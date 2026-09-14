@@ -3,7 +3,34 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 
 const app = express();
-const PORT = 3000;
+
+// Port 3000 belongs to NexussEmu on this machine and 3005 to Second Brain,
+// so the hub defaults to 3006. Override with PORT.
+const PORT = Number(process.env.PORT) || 3006;
+
+/**
+ * Base URL of the Second Brain orchestrator this hub is a client of.
+ * Defaults to the local instance so a laptop-only deployment needs no config.
+ */
+const SECOND_BRAIN_URL = (
+  process.env.SECOND_BRAIN_ORCHESTRATOR_URL || 'http://127.0.0.1:3005'
+).replace(/\/$/, '');
+
+/** Owner user id, forwarded to Second Brain so chats attach to the right account. */
+const SECOND_BRAIN_USER_ID = process.env.SECOND_BRAIN_USER_ID || '';
+
+/**
+ * Credential for calling Second Brain's API, which authenticates every route.
+ * This hub has no user session of its own, so it presents the owner master key.
+ */
+const SECOND_BRAIN_API_KEY = process.env.SECOND_BRAIN_API_KEY || '';
+
+function orchestratorHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    ...extra,
+    ...(SECOND_BRAIN_API_KEY ? { Authorization: `Bearer ${SECOND_BRAIN_API_KEY}` } : {}),
+  };
+}
 
 app.use(express.json());
 
@@ -513,17 +540,112 @@ app.post('/api/second-brain-webhook', (req, res) => {
 // ==========================================
 // 4. GET /api/second-brain-status
 // ==========================================
-app.get('/api/second-brain-status', (req, res) => {
+/**
+ * Live status of the Second Brain orchestrator.
+ *
+ * This previously reported a hardcoded `connected` with a fixed 24ms ping, so
+ * the dashboard showed a healthy brain even when nothing was running. It now
+ * actually calls Second Brain and reports what came back — a disconnected hub
+ * must be able to say so, otherwise the panel is decorative.
+ *
+ * The probe hits /api/ecosystem/status, which reads the database, so a 200
+ * proves the whole path is up rather than just the HTTP listener.
+ */
+app.get('/api/second-brain-status', async (_req, res) => {
+  const startedAt = Date.now();
+  const probeUrl =
+    `${SECOND_BRAIN_URL}/api/ecosystem/status` +
+    (SECOND_BRAIN_USER_ID ? `?userId=${encodeURIComponent(SECOND_BRAIN_USER_ID)}` : '');
+
+  let status: 'connected' | 'degraded' | 'unreachable' = 'unreachable';
+  let error: string | undefined;
+  let linkedApps: number | undefined;
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    const upstream = await fetch(probeUrl, {
+      signal: controller.signal,
+      headers: orchestratorHeaders(),
+    }).finally(() => clearTimeout(timer));
+
+    if (upstream.ok) {
+      status = 'connected';
+      const payload = (await upstream.json().catch(() => null)) as { apps?: unknown[] } | null;
+      if (Array.isArray(payload?.apps)) {
+        linkedApps = payload.apps.filter((a: any) => a?.linked).length;
+      }
+    } else {
+      status = 'degraded';
+      error = `orchestrator returned ${upstream.status}`;
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+
   res.json({
-    status: 'connected',
-    orchestratorUrl: process.env.SECOND_BRAIN_ORCHESTRATOR_URL || 'https://second-brain.internal.lan',
-    brainVersion: 'v2.4.1-alpha',
-    pingMs: 24,
+    status,
+    orchestratorUrl: SECOND_BRAIN_URL,
+    pingMs: Date.now() - startedAt,
     lastHeartbeat: new Date().toISOString(),
-    activeContainers: Object.keys(sandboxSessions).length || 1,
+    linkedApps,
+    activeContainers: Object.keys(sandboxSessions).length,
     webhookCount: webhookLogs.length,
     ecosystemEventsCount: jarvisEcosystemEvents.length,
+    ...(error ? { error } : {}),
   });
+});
+
+/**
+ * Bridge: talk to Jarvis through the hub.
+ *
+ * Forwards a prompt to Second Brain's intent endpoint — the same path the
+ * workspace UI uses — so the hub speaks to the real brain (local model, real
+ * memory) instead of holding a second, disconnected conversation.
+ */
+app.post('/api/jarvis/chat', async (req, res) => {
+  const { prompt, userId, model } = (req.body ?? {}) as {
+    prompt?: string;
+    userId?: string;
+    model?: string;
+  };
+
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    return res.status(400).json({ error: 'prompt is required.' });
+  }
+
+  const resolvedUserId = userId || SECOND_BRAIN_USER_ID;
+  if (!resolvedUserId) {
+    return res
+      .status(400)
+      .json({ error: 'No userId supplied and SECOND_BRAIN_USER_ID is not configured.' });
+  }
+
+  try {
+    // Local CPU inference is slow; allow well past a normal HTTP timeout.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 600_000);
+
+    const upstream = await fetch(`${SECOND_BRAIN_URL}/api/workspace/intent`, {
+      method: 'POST',
+      headers: orchestratorHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        prompt,
+        userId: resolvedUserId,
+        model: model || 'local',
+        personality: { aiName: 'Jarvis', aiEmoji: '\u{1F916}', aiTone: 'warm' },
+      }),
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
+
+    const payload = await upstream.json().catch(() => ({ error: 'Invalid JSON from orchestrator.' }));
+    return res.status(upstream.status).json(payload);
+  } catch (err) {
+    return res.status(502).json({
+      error: 'Could not reach the Second Brain orchestrator.',
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
 });
 
 // ==============================================================================
