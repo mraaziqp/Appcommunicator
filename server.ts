@@ -7,6 +7,13 @@ const app = express();
 // Port 3000 belongs to NexussEmu on this machine and 3005 to Second Brain,
 // so the hub defaults to 3006. Override with PORT.
 const PORT = Number(process.env.PORT) || 3006;
+/**
+ * Loopback by default. /api/jarvis/chat forwards to Second Brain with the
+ * owner master key for any userId and has no login of its own, so on 0.0.0.0
+ * anyone on the Wi-Fi could read the owner's or Razia's memory (Jarvis Phase 0
+ * audit, 2026-12-11). Set HOST=0.0.0.0 only after those routes require a key.
+ */
+const HOST = process.env.HOST || '127.0.0.1';
 
 /**
  * Base URL of the Second Brain orchestrator this hub is a client of.
@@ -1997,8 +2004,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Component Registry & Sandbox Server running at http://0.0.0.0:${PORT}`);
+  app.listen(PORT, HOST, () => {
+    console.log(`Component Registry & Sandbox Server running at http://${HOST}:${PORT}`);
   });
 }
 
